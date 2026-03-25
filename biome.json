@@ -1,0 +1,8 @@
+{
+  "files": {
+    "includes": ["manifest.json", "src/**/*.js", "README.md"]
+  },
+  "formatter": {
+    "indentStyle": "space"
+  }
+}
