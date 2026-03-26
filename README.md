@@ -10,4 +10,4 @@ Focused URL Copy is a Firefox extension that copies the focused frame URL when a
 
 ## Install
 
-[<img src="https://labels.tahoe.be/firefox_download_dark.svg" height="53" alt="Download Focused URL Copy for Firefox">](https://addons.mozilla.org/firefox/addon/./)
+[<img src="https://labels.tahoe.be/firefox_download_dark.svg" height="53" alt="Download Focused URL Copy for Firefox">](https://addons.mozilla.org/en-US/firefox/addon/focused-url-copy/)
