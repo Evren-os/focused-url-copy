@@ -34,7 +34,10 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "focused-url-copy@evren-os"
+      "id": "focused-url-copy@evren-os",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
     }
   }
 }
