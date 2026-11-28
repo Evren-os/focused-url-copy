@@ -1,8 +1,11 @@
 {
   "files": {
-    "includes": ["manifest.json", "src/**/*.js", "README.md"]
+    "includes": ["download/**", "scripts/**", "!scripts/bcd"]
   },
-  "formatter": {
-    "indentStyle": "space"
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
+  "linter": { "enabled": true, "rules": { "preset": "recommended" } },
+  "json": {
+    "parser": { "allowComments": false },
+    "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2 }
   }
 }
