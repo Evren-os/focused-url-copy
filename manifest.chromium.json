@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Focused URL Copy",
+  "version": "1.5.2",
+  "description": "Copies the focused frame URL when possible, otherwise the page URL.",
+  "permissions": ["activeTab", "scripting", "clipboardWrite", "contextMenus", "storage", "tabs"],
+  "background": {
+    "service_worker": "src/background.js",
+    "scripts": ["src/background.js"]
+  },
+  "action": {
+    "default_title": "Copy focused frame or page URL",
+    "default_icon": {
+      "19": "icons/icon-action-19.png",
+      "38": "icons/icon-action-38.png"
+    }
+  },
+  "options_ui": {
+    "page": "src/options.html",
+    "open_in_tab": false
+  },
+  "commands": {
+    "copy-focused-url": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Period"
+      },
+      "description": "Copy the focused frame URL or page URL"
+    }
+  },
+  "icons": {
+    "16": "icons/addon-icon-16.png",
+    "32": "icons/addon-icon-32.png",
+    "48": "icons/addon-icon-48.png",
+    "96": "icons/addon-icon-96.png",
+    "128": "icons/addon-icon-128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none';"
+  }
+}
