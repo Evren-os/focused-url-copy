@@ -29,7 +29,7 @@ const FAILURE_MESSAGES = {
 // Firefox never grants `contextMenus`, and !IS_FIREFOX enforces isolation.
 const TAB_MENU_CONTEXT = api?.contextMenus?.ContextType?.TAB;
 const TAB_MENU_SUPPORTED =
-  !IS_FIREFOX && typeof api?.contextMenus?.create === "function" && Boolean(TAB_MENU_CONTEXT);
+  typeof api?.contextMenus?.create === "function" && Boolean(TAB_MENU_CONTEXT);
 
 // Register event listeners synchronously at the top level so event pages
 // and MV3 service workers wake reliably for every event.
