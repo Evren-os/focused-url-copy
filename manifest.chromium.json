@@ -1,12 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Focused URL Copy",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Copies the focused frame URL when possible, otherwise the page URL.",
-  "permissions": ["activeTab", "scripting", "clipboardWrite", "contextMenus", "storage", "tabs"],
+  "minimum_chrome_version": "157",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "clipboardWrite",
+    "contextMenus",
+    "tabs",
+    "notifications"
+  ],
   "background": {
-    "service_worker": "src/background.js",
-    "scripts": ["src/background.js"]
+    "service_worker": "src/background.js"
   },
   "action": {
     "default_title": "Copy focused frame or page URL",
@@ -14,10 +21,6 @@
       "19": "icons/icon-action-19.png",
       "38": "icons/icon-action-38.png"
     }
-  },
-  "options_ui": {
-    "page": "src/options.html",
-    "open_in_tab": false
   },
   "commands": {
     "copy-focused-url": {

@@ -2,33 +2,93 @@ const FALLBACK_PAGE_PROTOCOLS = new Set(["http:", "https:", "file:"]);
 const AUTO_CLOSE_MS = 2000;
 const TOAST_ENTER_MS = 190;
 const TOAST_EXIT_MS = 170;
-const TAB_MENU_STORAGE_KEY = "tabContextMenuEnabled";
 const TAB_MENU_ITEM_ID = "copy-tab-urls";
-const TAB_MENU_CONTEXTS = ["tab"];
-const BADGE_AUTO_CLEAR_MS = 2000;
-const BADGE_SUCCESS_COLOR = "#15803d";
-const BADGE_FAILURE_COLOR = "#b91c1c";
+const TAB_MENU_NOTIFICATION_ID = "copy-tab-urls-status";
 
-const FAILURE_MESSAGES = {
-  "restricted-page": "Firefox blocks this page from extension access.",
-  "no-url": "This tab does not expose a URL the extension can copy.",
-  "probe-failed": "The extension could not determine the focused frame URL.",
-  "clipboard-failed": "Firefox blocked clipboard access for this action.",
-};
-
-// Firefox exposes the promise-based `browser` global; Chromium exposes `chrome`.
+// Firefox exposes the promise-based `browser` global; Chromium exposes `chrome`
+// (and, from Chrome 148, `browser` as well).
 const api = globalThis.browser ?? globalThis.chrome;
 
-// The tab-strip context menu stays dormant unless the loaded manifest granted
-// both `contextMenus` and `storage`.
-function tabMenuSupported() {
-  return (
-    typeof api?.contextMenus?.create === "function" &&
-    typeof api?.storage?.local?.get === "function"
-  );
+// Only Firefox implements runtime.getBrowserInfo().
+const IS_FIREFOX = typeof api?.runtime?.getBrowserInfo === "function";
+const BROWSER_NAME = IS_FIREFOX ? "Firefox" : "This browser";
+
+const FAILURE_MESSAGES = {
+  "restricted-page": `${BROWSER_NAME} blocks this page from extension access.`,
+  "no-url": "This tab does not expose a URL the extension can copy.",
+  "no-tab-urls": "The selected tabs do not expose any URLs the extension can copy.",
+  "probe-failed": "The extension could not determine the focused frame URL.",
+  "clipboard-failed": `${BROWSER_NAME} blocked clipboard access for this action.`,
+};
+
+// The "Copy URLs" tab-strip menu item is Chromium-only (Chrome 150+).
+// Firefox never grants `contextMenus`, and !IS_FIREFOX enforces isolation.
+const TAB_MENU_CONTEXT = api?.contextMenus?.ContextType?.TAB;
+const TAB_MENU_SUPPORTED =
+  !IS_FIREFOX && typeof api?.contextMenus?.create === "function" && Boolean(TAB_MENU_CONTEXT);
+
+// Register event listeners synchronously at the top level so event pages
+// and MV3 service workers wake reliably for every event.
+
+// Firefox only (`page_action`): the page action has to be shown tab by tab.
+if (api?.pageAction) {
+  api.runtime.onInstalled.addListener(() => {
+    void showActiveTabs();
+  });
+
+  api.runtime.onStartup.addListener(() => {
+    void showActiveTabs();
+  });
+
+  api.tabs.onActivated.addListener(({ tabId }) => {
+    void showPageAction(tabId);
+  });
+
+  api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!changeInfo.status && !changeInfo.url) {
+      return;
+    }
+
+    void showPageAction(tabId);
+  });
+
+  api.pageAction.onClicked.addListener((tab) => {
+    void copyFocusedUrlForTab(tab);
+  });
 }
 
-function showPageAction(tabId) {
+// Chromium only (`action`).
+if (api?.action) {
+  api.action.onClicked.addListener((tab) => {
+    void copyFocusedUrlForTab(tab);
+  });
+}
+
+api?.commands?.onCommand?.addListener((command, tab) => {
+  if (command !== "copy-focused-url") {
+    return;
+  }
+
+  void copyFocusedUrlForTab(tab);
+});
+
+// Chromium only: register the tab-strip "Copy URLs" item on install/update.
+// Context menu items persist across restarts, avoiding onStartup wakeups.
+if (TAB_MENU_SUPPORTED) {
+  api.runtime.onInstalled.addListener(() => {
+    void registerTabMenuItem();
+  });
+
+  api.contextMenus.onClicked.addListener((info, tab) => {
+    if (info?.menuItemId !== TAB_MENU_ITEM_ID) {
+      return;
+    }
+
+    void copySelectedTabUrls(tab);
+  });
+}
+
+async function showPageAction(tabId) {
   if (typeof api?.pageAction?.show !== "function") {
     return;
   }
@@ -37,7 +97,11 @@ function showPageAction(tabId) {
     return;
   }
 
-  api.pageAction.show(tabId).catch(() => {});
+  try {
+    await api.pageAction.show(tabId);
+  } catch {
+    // Ignore closed or transient tabs.
+  }
 }
 
 async function showActiveTabs() {
@@ -48,77 +112,16 @@ async function showActiveTabs() {
   try {
     const tabs = await api.tabs.query({ active: true });
 
-    await Promise.all(
-      tabs
-        .map((tab) => tab.id)
-        .filter((tabId) => Number.isInteger(tabId))
-        .map((tabId) => api.pageAction.show(tabId).catch(() => {})),
-    );
+    await Promise.all(tabs.map((tab) => showPageAction(tab.id)));
   } catch {
     // Ignore transient startup states.
   }
 }
 
-api.runtime.onInstalled.addListener(() => {
-  void showActiveTabs();
-  void syncTabMenuItemToStoredSetting();
-});
-
-api.runtime.onStartup.addListener(() => {
-  void showActiveTabs();
-  void syncTabMenuItemToStoredSetting();
-});
-
-if (api?.pageAction) {
-  api.tabs.onActivated.addListener(({ tabId }) => {
-    showPageAction(tabId);
-  });
-
-  api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (!changeInfo.status && !changeInfo.url) {
-      return;
-    }
-
-    showPageAction(tabId);
-  });
-
-  api.pageAction.onClicked.addListener((tab) => {
-    void copyFocusedUrlForTab(tab);
-  });
-}
-
-if (api?.action) {
-  api.action.onClicked.addListener((tab) => {
-    void copyFocusedUrlForTab(tab);
-  });
-}
-
-api.commands.onCommand.addListener((command, tab) => {
-  if (command !== "copy-focused-url") {
-    return;
-  }
-
-  void copyFocusedUrlForTab(tab);
-});
-
-if (tabMenuSupported()) {
-  api.contextMenus.onClicked.addListener((_info, tab) => {
-    void copySelectedTabUrls(tab);
-  });
-
-  api.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !(TAB_MENU_STORAGE_KEY in (changes ?? {}))) {
-      return;
-    }
-
-    void syncTabMenuItem(changes[TAB_MENU_STORAGE_KEY]?.newValue ?? true);
-  });
-}
-
 async function copyFocusedUrlForTab(tabFromEvent) {
   const tab = await getActionTargetTab(tabFromEvent);
 
-  if (!tab || !Number.isInteger(tab.id)) {
+  if (!tab || !Number.isInteger(tab.id) || tab.id < 0) {
     return;
   }
 
@@ -146,7 +149,7 @@ async function copyFocusedUrlForTab(tabFromEvent) {
     return;
   }
 
-  if (injectionResults.some((entry) => entry.error)) {
+  if (!Array.isArray(injectionResults) || injectionResults.some((entry) => entry?.error)) {
     await showToastForTab(tab.id, FAILURE_MESSAGES["probe-failed"]);
     return;
   }
@@ -162,9 +165,7 @@ async function copyFocusedUrlForTab(tabFromEvent) {
     return;
   }
 
-  try {
-    await navigator.clipboard.writeText(target.url);
-  } catch {
+  if (!(await writeToClipboard(target.url))) {
     await showToastForTab(tab.id, FAILURE_MESSAGES["clipboard-failed"]);
     return;
   }
@@ -173,13 +174,7 @@ async function copyFocusedUrlForTab(tabFromEvent) {
 }
 
 async function copyPageUrlWithoutProbe(tab) {
-  if (!hasUrl(tab?.url)) {
-    return false;
-  }
-
-  try {
-    await navigator.clipboard.writeText(tab.url);
-  } catch {
+  if (!hasUrl(tab?.url) || !(await writeToClipboard(tab.url))) {
     return false;
   }
 
@@ -187,15 +182,30 @@ async function copyPageUrlWithoutProbe(tab) {
   return true;
 }
 
+// Chromium 157+ MV3 service workers can write via navigator.clipboard directly
+// when granted `clipboardWrite`. Never rejects.
+async function writeToClipboard(text) {
+  if (typeof globalThis.navigator?.clipboard?.writeText !== "function") {
+    return false;
+  }
+
+  try {
+    await globalThis.navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function getActionTargetTab(tabFromEvent) {
-  if (tabFromEvent && Number.isInteger(tabFromEvent.id)) {
+  if (tabFromEvent && Number.isInteger(tabFromEvent.id) && tabFromEvent.id >= 0) {
     return tabFromEvent;
   }
 
   try {
     const tabs = await api.tabs.query({
       active: true,
-      currentWindow: true,
+      lastFocusedWindow: true,
     });
 
     return tabs[0] ?? null;
@@ -206,6 +216,18 @@ async function getActionTargetTab(tabFromEvent) {
 
 function hasUrl(value) {
   return typeof value === "string" && value.trim() !== "";
+}
+
+function getTabCopyUrl(tab) {
+  if (hasUrl(tab?.url) && tab.url !== "about:blank") {
+    return tab.url;
+  }
+
+  if (hasUrl(tab?.pendingUrl)) {
+    return tab.pendingUrl;
+  }
+
+  return hasUrl(tab?.url) ? tab.url : null;
 }
 
 function isExplicitlyRestrictedPageUrl(value) {
@@ -254,150 +276,119 @@ function resolveCopyTarget({ probeResult, tabUrl }) {
   };
 }
 
-async function syncTabMenuItemToStoredSetting() {
-  if (!tabMenuSupported()) {
-    return;
-  }
-
-  let enabled = true;
-
-  try {
-    const stored = await api.storage.local.get(TAB_MENU_STORAGE_KEY);
-    enabled = stored?.[TAB_MENU_STORAGE_KEY] ?? true;
-  } catch {
-    // Keep the documented default when storage is briefly unavailable.
-  }
-
-  await syncTabMenuItem(enabled);
-}
-
-async function syncTabMenuItem(enabled) {
-  const menus = api?.contextMenus;
-
-  if (typeof menus?.removeAll !== "function") {
+async function registerTabMenuItem() {
+  if (!TAB_MENU_SUPPORTED) {
     return;
   }
 
   try {
-    // Menu items persist across service-worker restarts; resetting first
-    // keeps a single item and avoids duplicate-id creation errors.
-    await menus.removeAll();
-  } catch {
-    // A failed reset is recovered by the duplicate-id check below.
+    // Menu items persist across restarts and updates; reset first to avoid
+    // duplicate-id errors or stale entries from prior versions.
+    await api.contextMenus.removeAll();
+
+    api.contextMenus.create(
+      {
+        id: TAB_MENU_ITEM_ID,
+        title: "Copy URLs",
+        contexts: [TAB_MENU_CONTEXT],
+      },
+      () => {
+        // Reading lastError marks it as handled for the callback-based API.
+        const lastError = api.runtime?.lastError;
+
+        if (lastError) {
+          console.warn("Focused URL Copy: tab menu item not created.", lastError.message);
+        }
+      },
+    );
+  } catch (error) {
+    console.warn("Focused URL Copy: tab menu item not created.", error);
   }
-
-  if (!enabled) {
-    return;
-  }
-
-  menus.create(
-    {
-      id: TAB_MENU_ITEM_ID,
-      title: "Copy URLs",
-      contexts: TAB_MENU_CONTEXTS,
-    },
-    () => {
-      // Reading lastError marks it as handled for the callback-based API.
-      const lastError = api.runtime?.lastError;
-
-      if (lastError) {
-        console.warn(
-          "Focused URL Copy: context menu item not created.",
-          lastError.message,
-        );
-      }
-    },
-  );
 }
 
 async function copySelectedTabUrls(clickedTab) {
-  try {
-    const selectedTabs = await resolveSelectedTabs(clickedTab);
-    const copyableTabs = selectedTabs.filter((tab) => isCopyableUrl(tab?.url));
-
-    if (copyableTabs.length === 0) {
-      await flashActionBadge("!", BADGE_FAILURE_COLOR);
-      return;
-    }
-
-    const text = copyableTabs.map((tab) => tab.url).join("\n");
-
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      await flashActionBadge("!", BADGE_FAILURE_COLOR);
-      return;
-    }
-
-    const label = copyableTabs.length > 99 ? "✓99+" : `✓${copyableTabs.length}`;
-
-    await flashActionBadge(label, BADGE_SUCCESS_COLOR);
-  } catch {
-    await flashActionBadge("!", BADGE_FAILURE_COLOR);
-  }
-}
-
-async function resolveSelectedTabs(clickedTab) {
-  let selectedTabs = [];
-
-  try {
-    selectedTabs = await api.tabs.query({
-      currentWindow: true,
-      highlighted: true,
-    });
-  } catch {
-    return clickedTab && Number.isInteger(clickedTab.id) ? [clickedTab] : [];
-  }
-
-  const tabsById = new Map();
-
-  for (const tab of selectedTabs) {
-    if (tab && Number.isInteger(tab.id)) {
-      tabsById.set(tab.id, tab);
-    }
-  }
-
-  if (
-    clickedTab &&
-    Number.isInteger(clickedTab.id) &&
-    !tabsById.has(clickedTab.id)
-  ) {
-    tabsById.set(clickedTab.id, clickedTab);
-  }
-
-  return [...tabsById.values()].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-}
-
-function isCopyableUrl(value) {
-  return hasUrl(value) && !isExplicitlyRestrictedPageUrl(value);
-}
-
-async function flashActionBadge(text, color) {
-  const actionApi = api?.action;
-
-  if (typeof actionApi?.setBadgeText !== "function") {
+  if (!clickedTab || !Number.isInteger(clickedTab.id) || clickedTab.id < 0) {
     return;
   }
 
-  try {
-    await actionApi.setBadgeText({ text });
+  const tabs = await resolveSelectedTabs(clickedTab);
+  const urls = tabs.map(getTabCopyUrl).filter(hasUrl);
 
-    if (typeof actionApi.setBadgeBackgroundColor === "function") {
-      await actionApi.setBadgeBackgroundColor({ color });
-    }
-
-    setTimeout(() => {
-      actionApi.setBadgeText({ text: "" }).catch(() => {});
-    }, BADGE_AUTO_CLEAR_MS);
-  } catch {
-    // Badge feedback is best-effort; the clipboard state is unaffected.
+  if (urls.length === 0) {
+    await showTabCopyNotification(FAILURE_MESSAGES["no-tab-urls"]);
+    return;
   }
+
+  if (!(await writeToClipboard(urls.join("\n")))) {
+    await showTabCopyNotification(FAILURE_MESSAGES["clipboard-failed"]);
+    return;
+  }
+
+  await showTabCopyNotification(
+    urls.length === 1 ? "Copied URL to clipboard" : `Copied ${urls.length} URLs to clipboard`,
+  );
+}
+
+async function showTabCopyNotification(message) {
+  if (typeof api?.notifications?.create !== "function") {
+    return;
+  }
+
+  const manifest = api.runtime?.getManifest?.();
+  const title = hasUrl(manifest?.name) ? manifest.name : "Focused URL Copy";
+  const iconUrl = getNotificationIconUrl(manifest?.icons);
+
+  try {
+    await api.notifications.create(TAB_MENU_NOTIFICATION_ID, {
+      type: "basic",
+      iconUrl,
+      title,
+      message,
+      silent: true,
+    });
+  } catch {
+    // Best-effort confirmation; clipboard state is unaffected.
+  }
+}
+
+function getNotificationIconUrl(icons) {
+  if (icons && typeof icons === "object") {
+    for (const size of ["128", "96", "48", "32", "16"]) {
+      if (hasUrl(icons[size])) {
+        return api.runtime?.getURL?.(icons[size]) ?? icons[size];
+      }
+    }
+  }
+
+  return api?.runtime?.getURL?.("icons/addon-icon-128.png") ?? "icons/addon-icon-128.png";
+}
+
+// Mirrors native browser tab-menu behavior: right-clicking a tab inside the
+// selection acts on all highlighted tabs in index order; right-clicking an
+// unselected tab acts on that clicked tab alone.
+async function resolveSelectedTabs(clickedTab) {
+  const queryInfo = Number.isInteger(clickedTab.windowId)
+    ? { windowId: clickedTab.windowId, highlighted: true }
+    : { lastFocusedWindow: true, highlighted: true };
+
+  try {
+    const highlighted = await api.tabs.query(queryInfo);
+
+    if (Array.isArray(highlighted) && highlighted.some((tab) => tab?.id === clickedTab.id)) {
+      return highlighted
+        .filter((tab) => Number.isInteger(tab?.id) && tab.id >= 0)
+        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    }
+  } catch {
+    // Fall back to the clicked tab alone.
+  }
+
+  return [clickedTab];
 }
 
 function focusProbe() {
   const normalizeFrameSrc = (frameElement) => {
-    const baseUri =
-      frameElement?.ownerDocument?.baseURI || document.baseURI || undefined;
+    const baseUri = frameElement?.ownerDocument?.baseURI || document.baseURI || undefined;
     const rawSrc = frameElement.getAttribute("src");
 
     if (typeof rawSrc === "string" && rawSrc.trim() !== "") {
@@ -422,10 +413,7 @@ function focusProbe() {
       return false;
     }
 
-    const localName =
-      typeof element.localName === "string"
-        ? element.localName.toLowerCase()
-        : "";
+    const localName = typeof element.localName === "string" ? element.localName.toLowerCase() : "";
 
     return localName === "iframe" || localName === "frame";
   };
@@ -471,13 +459,10 @@ function focusProbe() {
 function showToast(message, autoCloseMs, enterMs, exitMs) {
   const hostId = "focused-url-copy-toast-host";
   const previous = document.getElementById(hostId);
-  const safeAutoCloseMs =
-    Number.isFinite(autoCloseMs) && autoCloseMs > 0 ? autoCloseMs : 2000;
+  const safeAutoCloseMs = Number.isFinite(autoCloseMs) && autoCloseMs > 0 ? autoCloseMs : 2000;
   const safeEnterMs = Number.isFinite(enterMs) && enterMs >= 0 ? enterMs : 190;
   const safeExitMs =
-    Number.isFinite(exitMs) && exitMs >= 0
-      ? Math.min(exitMs, safeAutoCloseMs)
-      : 170;
+    Number.isFinite(exitMs) && exitMs >= 0 ? Math.min(exitMs, safeAutoCloseMs) : 170;
 
   if (previous) {
     previous.remove();
@@ -535,7 +520,7 @@ function showToast(message, autoCloseMs, enterMs, exitMs) {
         },
         {
           opacity: 1,
-          transform: "translate3d(0, 0,, 0) scale(1)".replace(",,", ", "),
+          transform: "translate3d(0, 0, 0) scale(1)",
           filter: "blur(0)",
         },
       ],
@@ -549,42 +534,43 @@ function showToast(message, autoCloseMs, enterMs, exitMs) {
 
   const exitDelay = Math.max(0, safeAutoCloseMs - safeExitMs);
 
-  window.setTimeout(() => {
+  window.setTimeout(async () => {
     if (!host.isConnected) {
       return;
     }
 
-    if (prefersReducedMotion) {
+    if (prefersReducedMotion || typeof box.animate !== "function") {
       removeToast();
       return;
     }
 
-    if (typeof box.animate !== "function") {
+    try {
+      const exitAnimation = box.animate(
+        [
+          {
+            opacity: 1,
+            transform: "translate3d(0, 0, 0) scale(1)",
+            filter: "blur(0)",
+          },
+          {
+            opacity: 0,
+            transform: "translate3d(0, -8px, 0) scale(0.992)",
+            filter: "blur(4px)",
+          },
+        ],
+        {
+          duration: safeExitMs,
+          easing: "cubic-bezier(0.4, 0, 1, 1)",
+          fill: "forwards",
+        },
+      );
+
+      await exitAnimation.finished;
+    } catch {
+      // Animation may cancel if the toast is replaced or removed early.
+    } finally {
       removeToast();
-      return;
     }
-
-    const exitAnimation = box.animate(
-      [
-        {
-          opacity: 1,
-          transform: "translate3d(0, 0, 0) scale(1)",
-          filter: "blur(0)",
-        },
-        {
-          opacity: 0,
-          transform: "translate3d(0, -8px, 0) scale(0.992)",
-          filter: "blur(4px)",
-        },
-      ],
-      {
-        duration: safeExitMs,
-        easing: "cubic-bezier(0.4, 0, 1, 1)",
-        fill: "forwards",
-      },
-    );
-
-    exitAnimation.finished.catch(() => {}).finally(removeToast);
   }, exitDelay);
 }
 

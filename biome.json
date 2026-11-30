@@ -1,6 +1,6 @@
 {
   "files": {
-    "includes": ["download/**", "scripts/**", "!scripts/bcd"]
+    "includes": ["src/**", "*.json"]
   },
   "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
   "linter": { "enabled": true, "rules": { "preset": "recommended" } },
