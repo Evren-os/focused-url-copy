@@ -3,6 +3,8 @@ const AUTO_CLOSE_MS = 2000;
 const TOAST_ENTER_MS = 190;
 const TOAST_EXIT_MS = 170;
 const TAB_MENU_ITEM_ID = "copy-tab-urls";
+const TAB_MENU_TITLE_SINGLE = "Copy URL";
+const TAB_MENU_TITLE_MULTI = "Copy URLs";
 const TAB_MENU_NOTIFICATION_ID = "copy-tab-urls-status";
 
 // Firefox exposes the promise-based `browser` global; Chromium exposes `chrome`
@@ -12,6 +14,8 @@ const api = globalThis.browser ?? globalThis.chrome;
 // Only Firefox implements runtime.getBrowserInfo().
 const IS_FIREFOX = typeof api?.runtime?.getBrowserInfo === "function";
 const BROWSER_NAME = IS_FIREFOX ? "Firefox" : "This browser";
+const SPLIT_VIEW_NONE = api?.tabs?.SPLIT_VIEW_ID_NONE ?? -1;
+const WINDOW_ID_NONE = api?.windows?.WINDOW_ID_NONE ?? -1;
 
 const FAILURE_MESSAGES = {
   "restricted-page": `${BROWSER_NAME} blocks this page from extension access.`,
@@ -21,7 +25,7 @@ const FAILURE_MESSAGES = {
   "clipboard-failed": `${BROWSER_NAME} blocked clipboard access for this action.`,
 };
 
-// The "Copy URLs" tab-strip menu item is Chromium-only (Chrome 150+).
+// The "Copy URL" / "Copy URLs" tab-strip menu item is Chromium-only (M150+).
 // Firefox never grants `contextMenus`, and !IS_FIREFOX enforces isolation.
 const TAB_MENU_CONTEXT = api?.contextMenus?.ContextType?.TAB;
 const TAB_MENU_SUPPORTED =
@@ -72,8 +76,8 @@ api?.commands?.onCommand?.addListener((command, tab) => {
   void copyFocusedUrlForTab(tab);
 });
 
-// Chromium only: register the tab-strip "Copy URLs" item on install/update.
-// Context menu items persist across restarts, avoiding onStartup wakeups.
+// Chromium only: register the tab-strip menu item on install/update and keep
+// its title ("Copy URL" vs "Copy URLs") synced with multi-tab selection.
 if (TAB_MENU_SUPPORTED) {
   api.runtime.onInstalled.addListener(() => {
     void registerTabMenuItem();
@@ -85,6 +89,34 @@ if (TAB_MENU_SUPPORTED) {
     }
 
     void copySelectedTabUrls(tab);
+  });
+
+  api.tabs?.onHighlighted?.addListener(() => {
+    void syncTabMenuTitle();
+  });
+
+  api.tabs?.onRemoved?.addListener((_tabId, removeInfo) => {
+    if (removeInfo?.isWindowClosing) {
+      return;
+    }
+
+    void syncTabMenuTitle();
+  });
+
+  api.tabs?.onUpdated?.addListener((_tabId, changeInfo) => {
+    if (changeInfo?.splitViewId === undefined) {
+      return;
+    }
+
+    void syncTabMenuTitle();
+  });
+
+  api.windows?.onFocusChanged?.addListener((windowId) => {
+    if (windowId === WINDOW_ID_NONE) {
+      return;
+    }
+
+    void syncTabMenuTitle();
   });
 }
 
@@ -276,6 +308,57 @@ function resolveCopyTarget({ probeResult, tabUrl }) {
   };
 }
 
+// Chromium marks both panes of a Split View as `highlighted` even without
+// multi-selection; exclude a standalone split pair.
+function isSingleSplitViewSelection(tabs) {
+  if (!Array.isArray(tabs) || tabs.length < 2) {
+    return false;
+  }
+
+  const splitId = tabs[0]?.splitViewId;
+
+  if (!Number.isInteger(splitId) || splitId === SPLIT_VIEW_NONE) {
+    return false;
+  }
+
+  return tabs.every((tab) => tab?.splitViewId === splitId);
+}
+
+function isMultiTabSelection(highlightedTabs) {
+  return (
+    Array.isArray(highlightedTabs) &&
+    highlightedTabs.length > 1 &&
+    !isSingleSplitViewSelection(highlightedTabs)
+  );
+}
+
+async function getDesiredTabMenuTitle() {
+  try {
+    const highlighted = await api.tabs.query({
+      lastFocusedWindow: true,
+      highlighted: true,
+    });
+
+    return isMultiTabSelection(highlighted) ? TAB_MENU_TITLE_MULTI : TAB_MENU_TITLE_SINGLE;
+  } catch {
+    return TAB_MENU_TITLE_SINGLE;
+  }
+}
+
+async function syncTabMenuTitle() {
+  if (!TAB_MENU_SUPPORTED || typeof api.contextMenus?.update !== "function") {
+    return;
+  }
+
+  const title = await getDesiredTabMenuTitle();
+
+  try {
+    await api.contextMenus.update(TAB_MENU_ITEM_ID, { title });
+  } catch {
+    // Ignore transient states before onInstalled finishes creating the item.
+  }
+}
+
 async function registerTabMenuItem() {
   if (!TAB_MENU_SUPPORTED) {
     return;
@@ -285,11 +368,12 @@ async function registerTabMenuItem() {
     // Menu items persist across restarts and updates; reset first to avoid
     // duplicate-id errors or stale entries from prior versions.
     await api.contextMenus.removeAll();
+    const title = await getDesiredTabMenuTitle();
 
     api.contextMenus.create(
       {
         id: TAB_MENU_ITEM_ID,
-        title: "Copy URLs",
+        title,
         contexts: [TAB_MENU_CONTEXT],
       },
       () => {
@@ -363,21 +447,21 @@ function getNotificationIconUrl(icons) {
   return api?.runtime?.getURL?.("icons/addon-icon-128.png") ?? "icons/addon-icon-128.png";
 }
 
-// Mirrors native browser tab-menu behavior: right-clicking a tab inside the
-// selection acts on all highlighted tabs in index order; right-clicking an
-// unselected tab acts on that clicked tab alone.
+// Mirrors native browser tab-menu behavior: right-clicking a tab inside an
+// explicit multi-tab selection acts on all selected tabs in index order;
+// single tabs (including an ungrouped split pane) act only on clickedTab.
 async function resolveSelectedTabs(clickedTab) {
   const queryInfo = Number.isInteger(clickedTab.windowId)
     ? { windowId: clickedTab.windowId, highlighted: true }
     : { lastFocusedWindow: true, highlighted: true };
 
   try {
-    const highlighted = await api.tabs.query(queryInfo);
+    const highlighted = (await api.tabs.query(queryInfo)).filter(
+      (tab) => Number.isInteger(tab?.id) && tab.id >= 0,
+    );
 
-    if (Array.isArray(highlighted) && highlighted.some((tab) => tab?.id === clickedTab.id)) {
-      return highlighted
-        .filter((tab) => Number.isInteger(tab?.id) && tab.id >= 0)
-        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    if (isMultiTabSelection(highlighted) && highlighted.some((tab) => tab.id === clickedTab.id)) {
+      return highlighted.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
     }
   } catch {
     // Fall back to the clicked tab alone.
